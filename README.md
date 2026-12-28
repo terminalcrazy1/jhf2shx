@@ -26,7 +26,14 @@ Needs MinGW-w64 gcc + windres (tested with w64devkit 2.12.1, GCC 16.2.0):
 make
 ```
 
-Produces `jhf2shx.exe` (Unicode, per-monitor DPI aware, common controls v6 manifest).
+Produces `jhf2shx.exe` (Unicode, per-monitor DPI aware, common controls v6 manifest, embedded app icon).
+
+## Layout
+
+- `src/jhf2shx.c` — whole app: JHF parser, SHX encoder/decoder, Win32 GUI, `--convert` CLI
+- `res/` — resource script, v6 manifest + DPI awareness, app icon (`jhf2shx.ico`); `windres` compiles it into the exe
+- `fonts/` — test fonts (`scriptc.jhf`, `timesr.jhf`) used for validation and preview checks
+- `tools/` — PowerShell dev helpers: `validate_shx.ps1` (SHX round-trip validator), `shot.ps1` (GUI screenshot)
 
 ## Formats
 
@@ -56,10 +63,15 @@ Layout verified byte-for-byte against a real Autodesk `SIMPLEX8.shx`.
 
 ## Validation
 
-`tools/validate_shx.py in.jhf out.shx` is an independent Python decoder: it re-parses the
-SHX, checks header/count/lengths/trailing bytes, `above`/`below`/`modes`, glyph code set =
-95 ASCII glyphs, and that every decoded stroke point and advance width equals the JHF
-geometry. Sample fonts: `scriptc.jhf` (9212 bytes), `timesr.jhf` (7660 bytes), both pass.
+`powershell -File tools/validate_shx.ps1 in.jhf out.shx` is an independent PowerShell
+decoder: it re-parses the SHX, checks header/count/lengths/trailing bytes, `above`/`below`/`modes`,
+glyph code set = 95 ASCII glyphs, and that every decoded stroke point and advance width equals
+the JHF geometry.
+
+```
+powershell -File tools/validate_shx.ps1 fonts/scriptc.jhf scriptc.shx   # 9212 bytes
+powershell -File tools/validate_shx.ps1 fonts/timesr.jhf timesr.shx     # 7660 bytes
+```
 
 `tools/shot.ps1` captures a screenshot of the running GUI for visual checks.
 - `.shx` files written are binary; GitHub/`git diff` will not show them meaningfully
