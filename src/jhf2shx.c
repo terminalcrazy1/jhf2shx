@@ -19,6 +19,74 @@
 #include <wchar.h>
 
 // ---------------------------------------------------------------------------
+// Byte buffer
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    unsigned char *d;
+    size_t n, cap;
+} Buf;
+
+static void die_oom(void)
+{
+    MessageBoxW(NULL, L"Out of memory", L"jhf2shx", MB_ICONERROR);
+    ExitProcess(1);
+}
+
+static void buf_reserve(Buf *b, size_t extra)
+{
+    if (b->n + extra <= b->cap) return;
+    size_t cap = b->cap ? b->cap : 1024;
+    while (cap < b->n + extra) cap *= 2;
+    unsigned char *nd = (unsigned char *)realloc(b->d, cap);
+    if (!nd) die_oom();
+    b->d = nd;
+    b->cap = cap;
+}
+
+static void put8(Buf *b, unsigned v)
+{
+    buf_reserve(b, 1);
+    b->d[b->n++] = (unsigned char)(v & 0xFF);
+}
+
+static void put16(Buf *b, unsigned v)
+{
+    put8(b, v);
+    put8(b, v >> 8);
+}
+
+static void put32(Buf *b, unsigned v)
+{
+    put8(b, v);
+    put8(b, v >> 8);
+    put8(b, v >> 16);
+    put8(b, v >> 24);
+}
+
+static void put_bytes(Buf *b, const void *data, size_t len)
+{
+    buf_reserve(b, len);
+    memcpy(b->d + b->n, data, len);
+    b->n += len;
+}
+
+// SHX XY-displacement command (0x08), split into signed-byte chunks
+static void put_move(Buf *b, int dx, int dy)
+{
+    while (dx != 0 || dy != 0) {
+        int cx = dx, cy = dy;
+        if (cx > 127) cx = 127; else if (cx < -127) cx = -127;
+        if (cy > 127) cy = 127; else if (cy < -127) cy = -127;
+        put8(b, 0x08);
+        put8(b, (unsigned char)(signed char)cx);
+        put8(b, (unsigned char)(signed char)cy);
+        dx -= cx;
+        dy -= cy;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JHF (Hershey / James Hurt format)
 // ---------------------------------------------------------------------------
 
@@ -144,6 +212,73 @@ static int jhf_load(const unsigned char *buf, size_t len, Font *f)
 }
 
 // ---------------------------------------------------------------------------
+// SHX encode (AutoCAD-86 unifont 1.0)
+// ---------------------------------------------------------------------------
+
+static const char SHX_HDR[] = "AutoCAD-86 unifont 1.0\r\n\x1a";
+
+static void encode_glyph(const Glyph *g, Buf *out)
+{
+    put8(out, 0x00); // shape-name NUL
+
+    int curx = 0, cury = 0;
+    for (int k = 0; k < g->nstrokes; k++) {
+        const Stroke *st = &g->strokes[k];
+        if (st->n == 0) continue;
+        int tx = st->pts[0].x - g->left, ty = -st->pts[0].y;
+        put8(out, 0x02); // pen up
+        put_move(out, tx - curx, ty - cury);
+        curx = tx; cury = ty;
+        put8(out, 0x01); // pen down
+        for (int i = 1; i < st->n; i++) {
+            tx = st->pts[i].x - g->left;
+            ty = -st->pts[i].y;
+            if (tx == curx && ty == cury) continue;
+            put_move(out, tx - curx, ty - cury);
+            curx = tx; cury = ty;
+        }
+    }
+
+    int adv = (g->right - g->left) + 1;
+    if (adv < 1) adv = 1;
+    put8(out, 0x02); // pen up
+    put_move(out, adv - curx, 0 - cury);
+    put8(out, 0x00); // end of shape
+}
+
+static void shx_encode(const Font *f, Buf *out)
+{
+    Buf body = {0};
+    int entries = 0;
+
+    for (int c = 32; c <= 126; c++) {
+        if (!f->g[c].present) continue;
+        Buf g = {0};
+        encode_glyph(&f->g[c], &g);
+        put16(&body, (unsigned)c);
+        put16(&body, (unsigned)g.n);
+        put_bytes(&body, g.d, g.n);
+        free(g.d);
+        entries++;
+    }
+
+    put_bytes(out, SHX_HDR, sizeof(SHX_HDR) - 1);
+    put32(out, (unsigned)(entries + 1));
+    size_t nameLen = strlen(f->name);
+    put16(out, (unsigned)(nameLen + 1 + 6));
+    put_bytes(out, f->name, nameLen);
+    put8(out, 0);
+    put8(out, (unsigned)f->above);
+    put8(out, (unsigned)f->below);
+    put8(out, 0); // modes: horizontal only
+    put8(out, 0);
+    put8(out, 0);
+    put8(out, 0);
+    put_bytes(out, body.d, body.n);
+    free(body.d);
+}
+
+// ---------------------------------------------------------------------------
 // File IO
 // ---------------------------------------------------------------------------
 
@@ -168,27 +303,64 @@ static int read_entire_file(const wchar_t *path, unsigned char **out, size_t *ou
     return 1;
 }
 
-// ---------------------------------------------------------------------------
-// CLI: --info in.jhf
-// ---------------------------------------------------------------------------
 
-
-static int cli_info(int argc, wchar_t **argv)
+static int write_entire_file(const wchar_t *path, const unsigned char *data, size_t len)
 {
-    if (argc < 2) return 2;
+    FILE *fp = _wfopen(path, L"wb");
+    if (!fp) return 0;
+    size_t wrote = fwrite(data, 1, len, fp);
+    int ok = (wrote == len) && (fclose(fp) == 0);
+    return ok;
+}
+
+
+static void stem_upper(const wchar_t *path, char *out, size_t outsz)
+{
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    size_t i = 0;
+    for (const wchar_t *p = base; *p && *p != L'.' && i + 1 < outsz; p++) {
+        wchar_t c = *p;
+        if (c >= L'a' && c <= L'z') c -= 32;
+        if (c < 32 || c > 126) c = '_';
+        out[i++] = (char)c;
+    }
+    out[i] = 0;
+    if (i == 0) { strcpy(out, "JHF"); }
+}
+
+
+static int convert_file(const wchar_t *jhfPath, Font *font, Buf *out)
+{
     unsigned char *raw = NULL;
     size_t rawLen = 0;
-    if (!read_entire_file(argv[1], &raw, &rawLen)) return 1;
-    Font *f = (Font *)calloc(1, sizeof(Font));
-    if (!f) { free(raw); return 2; }
-    int ok = jhf_load(raw, rawLen, f);
+    if (!read_entire_file(jhfPath, &raw, &rawLen)) return 0;
+    int ok = jhf_load(raw, rawLen, font);
     free(raw);
-    if (!ok) { free(f); return 1; }
-    int glyphs = 0;
-    for (int c = 32; c <= 126; c++) if (f->g[c].present) glyphs++;
-    wprintf(L"%d glyphs, above %d, below %d\n", glyphs, f->above, f->below);
+    if (!ok) return 0;
+    stem_upper(jhfPath, font->name, sizeof(font->name));
+    memset(out, 0, sizeof(*out));
+    shx_encode(font, out);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// CLI: --convert in.jhf out.shx
+// ---------------------------------------------------------------------------
+
+
+static int cli_convert(int argc, wchar_t **argv)
+{
+    if (argc < 3) return 2;
+    Font *f = (Font *)calloc(1, sizeof(Font));
+    if (!f) return 2;
+    Buf out = {0};
+    int ok = convert_file(argv[1], f, &out);
+    if (ok) ok = write_entire_file(argv[2], out.d, out.n);
+    free(out.d);
     free(f);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 static int split_cmdline(PWSTR cmd, wchar_t *argv[], int maxargs)
@@ -236,8 +408,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
 
     wchar_t *argv[8];
     int argc = split_cmdline(cmd, argv, 8);
-    if (argc >= 2 && wcscmp(argv[0], L"--info") == 0)
-        return cli_info(argc, argv);
+    if (argc >= 2 && wcscmp(argv[0], L"--convert") == 0)
+        return cli_convert(argc, argv);
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
