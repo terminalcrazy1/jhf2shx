@@ -11,4 +11,5 @@
 - CLI: `jhf2shx.exe --convert in.jhf out.shx` (argv[0] is "--convert", args at [1],[2]). GUI preload arg works with quoted spaces.
 - Test fonts: `~/Downloads/scriptc.jhf`, `~/Downloads/timesr.jhf`.
 - Screenshots: `tools/shot.ps1 -Exe exe -Arg path -Out png` (PowerShell -File quote handling: pass unquoted path, script quotes if spaces). `PrintWindow` hwnd flags 2.
-- git repo at ~/jhf2shx, commits lowercase plain.
+- git repo at ~/jhf2shx, commits lowercase plain. Pushed to https://github.com/terminalcrazy1/jhf2shx (public, main).
+- History built component by component: spec, scaffolding, jhf parser (+info probe), shx encoder (+convert), shx decoder+preview, gui controls/dialogs, validator tool, shot helper, readme, memory.
