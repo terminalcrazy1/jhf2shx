@@ -1,0 +1,14 @@
+# jhf2shx memory
+
+- Goal: simple GUI `.jhf` (Hershey) -> `.shx` (AutoCAD single-line) converter + preview. User approved spec 2026-12-28. DONE + validated.
+- UI: raw Win32 API, C, single file `src/jhf2shx.c`. Build: `make` needs `~/tools/w64devkit/bin` on PATH (w64devkit 2.12.1, GCC 16.2.0). Links comctl32/comdlg32/gdi32/user32, manifest in `res/`. `-municode -mwindows`.
+- **JHF is y-DOWN** (ascenders neg y, descenders pos y); SHX y-up -> negate y in encoder + extents. Easy to get wrong; preview upside-down if missed.
+- SHX target `AutoCAD-86 unifont 1.0`, layout verified vs real SIMPLEX8.shx. Stream: 00 end, 01 pen down, 02 pen up, 08 dx dy. Advance = final pen-up X. `above`=16 `below`=21 (scriptc), 16/16 (timesr).
+- JHF lines -> ASCII 32+ in order; code field decorative (timesr junk). pair0 = bearings; space+R = pen up.
+- `Font` struct ~6MB -> never put on stack (stack overflow crash); always calloc.
+- `WINDOW/STATIC` handle assignment bug fixed (S.hStatus now assigned, status text shows).
+- Validate: `python tools/validate_shx.py in.jhf out.shx` (independent decoder; both test fonts OK, 95 glyphs, 9212/7660 bytes).
+- CLI: `jhf2shx.exe --convert in.jhf out.shx` (argv[0] is "--convert", args at [1],[2]). GUI preload arg works with quoted spaces.
+- Test fonts: `~/Downloads/scriptc.jhf`, `~/Downloads/timesr.jhf`.
+- Screenshots: `tools/shot.ps1 -Exe exe -Arg path -Out png` (PowerShell -File quote handling: pass unquoted path, script quotes if spaces). `PrintWindow` hwnd flags 2.
+- git repo at ~/jhf2shx, commits lowercase plain.
