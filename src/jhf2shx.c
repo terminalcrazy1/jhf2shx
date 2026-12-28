@@ -412,7 +412,6 @@ static int run_glyph(HDC hdc, const unsigned char *d, int len, double ox, double
 // File IO
 // ---------------------------------------------------------------------------
 
-
 static int read_entire_file(const wchar_t *path, unsigned char **out, size_t *outLen)
 {
     *out = NULL; *outLen = 0;
@@ -433,7 +432,6 @@ static int read_entire_file(const wchar_t *path, unsigned char **out, size_t *ou
     return 1;
 }
 
-
 static int write_entire_file(const wchar_t *path, const unsigned char *data, size_t len)
 {
     FILE *fp = _wfopen(path, L"wb");
@@ -442,7 +440,6 @@ static int write_entire_file(const wchar_t *path, const unsigned char *data, siz
     int ok = (wrote == len) && (fclose(fp) == 0);
     return ok;
 }
-
 
 static void stem_upper(const wchar_t *path, char *out, size_t outsz)
 {
@@ -460,7 +457,15 @@ static void stem_upper(const wchar_t *path, char *out, size_t outsz)
     if (i == 0) { strcpy(out, "JHF"); }
 }
 
+static const wchar_t *base_name(const wchar_t *path)
+{
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    return base;
+}
 
+// Load a JHF file, encode to SHX bytes. On success fills font and out; returns 1.
 static int convert_file(const wchar_t *jhfPath, Font *font, Buf *out)
 {
     unsigned char *raw = NULL;
@@ -479,22 +484,36 @@ static int convert_file(const wchar_t *jhfPath, Font *font, Buf *out)
 // GUI state
 // ---------------------------------------------------------------------------
 
-#define IDC_PREVIEW 1008
+#define IDC_BTN_OPEN   1001
+#define IDC_BTN_SAVE   1002
+#define IDC_EDIT_TEXT  1003
+#define IDC_SLIDER     1004
+#define IDC_STATIC_FILE 1005
+#define IDC_STATIC_SIZE 1006
+#define IDC_STATUS     1007
+#define IDC_PREVIEW    1008
 
 #define PREVIEW_CLASS L"Jhf2ShxPreview"
 
 static struct {
-    HWND hwnd, hPreview;
+    HWND hwnd, hOpen, hSave, hEdit, hSlider, hFile, hSize, hStatus, hPreview;
     HFONT hFont;
     int dpi;
-    int has_shx;
+    int has_font, has_shx;
     int size_px;
-    Font *font;
+    wchar_t srcPath[MAX_PATH];
+    wchar_t srcStem[64];
+    Font *font;   // heap: ~2 MB
     Buf shx;
     ShxDec dec;
 } S;
 
 #define SC(v) MulDiv((v), S.dpi, 96)
+
+static void set_status(const wchar_t *text)
+{
+    if (S.hStatus) SetWindowTextW(S.hStatus, text);
+}
 
 static void update_preview(void)
 {
@@ -523,8 +542,73 @@ static void do_load_jhf(const wchar_t *path)
     free(S.shx.d);
     S.shx = nb;
     S.dec = nd;
+    S.has_font = 1;
     S.has_shx = 1;
+    wcsncpy(S.srcPath, path, MAX_PATH - 1);
+    S.srcPath[MAX_PATH - 1] = 0;
+
+    const wchar_t *base = base_name(path);
+    SetWindowTextW(S.hFile, base);
+    // stem without extension for default save name
+    wcsncpy(S.srcStem, base, 63);
+    S.srcStem[63] = 0;
+    wchar_t *dot = wcsrchr(S.srcStem, L'.');
+    if (dot) *dot = 0;
+
+    int glyphs = 0;
+    for (int c = 32; c <= 126; c++) if (S.dec.g[c].p) glyphs++;
+
+    wchar_t msg[256];
+    swprintf(msg, 256, L"%s: %d glyphs, %zu bytes SHX, cap %d / desc %d",
+             S.font->name, glyphs, S.shx.n, S.font->above, S.font->below);
+    set_status(msg);
+    EnableWindow(S.hSave, TRUE);
     update_preview();
+}
+
+static void do_open(void)
+{
+    wchar_t path[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = S.hwnd;
+    ofn.lpstrFilter = L"Hershey fonts (*.jhf)\0*.jhf\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Open Hershey font";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&ofn)) do_load_jhf(path);
+}
+
+static void do_save(void)
+{
+    if (!S.has_shx) return;
+    wchar_t path[MAX_PATH];
+    wcsncpy(path, S.srcStem[0] ? S.srcStem : L"font", MAX_PATH - 1);
+    path[MAX_PATH - 1] = 0;
+    if (wcslen(path) + 5 < MAX_PATH) wcscat(path, L".shx");
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = S.hwnd;
+    ofn.lpstrFilter = L"AutoCAD shape font (*.shx)\0*.shx\0All files (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Save SHX font";
+    ofn.lpstrDefExt = L"shx";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    if (!write_entire_file(path, S.shx.d, S.shx.n)) {
+        MessageBoxW(S.hwnd, L"Could not write the .shx file.", L"jhf2shx", MB_ICONERROR);
+        return;
+    }
+    wchar_t msg[MAX_PATH + 96];
+    swprintf(msg, sizeof(msg) / sizeof(msg[0]), L"Saved %zu bytes to %s", S.shx.n, base_name(path));
+    set_status(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +638,8 @@ static void preview_paint(HWND hwnd)
         return;
     }
 
-    const wchar_t *text = L"ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789";
+    wchar_t text[1024] = L"";
+    if (S.hEdit) GetWindowTextW(S.hEdit, text, 1024);
 
     int pad = SC(10);
     int above = S.dec.above > 0 ? S.dec.above : 1;
@@ -603,7 +688,6 @@ static void preview_paint(HWND hwnd)
     EndPaint(hwnd, &ps);
 }
 
-
 static LRESULT CALLBACK preview_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -619,18 +703,46 @@ static LRESULT CALLBACK preview_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-
 // ---------------------------------------------------------------------------
 // Main window
 // ---------------------------------------------------------------------------
 
+static HWND hSizeLabel, hTextLabel;
+
 static void layout_all(void)
 {
-    if (!S.hwnd) return;
+    if (!S.hwnd || !S.hOpen) return;
     RECT rc;
     GetClientRect(S.hwnd, &rc);
-    int m = SC(10);
-    MoveWindow(S.hPreview, m, m, rc.right - 2 * m, rc.bottom - 2 * m, TRUE);
+    int m = SC(10), bh = SC(26), gap = SC(8);
+    int bw = SC(124);
+    int y = m;
+
+    MoveWindow(S.hOpen, m, y, bw, bh, TRUE);
+    MoveWindow(S.hSave, rc.right - m - bw, y, bw, bh, TRUE);
+    int fx = m + bw + gap;
+    MoveWindow(S.hFile, fx, y, rc.right - m - bw - gap - fx, bh, TRUE);
+
+    y += bh + gap;
+    MoveWindow(hTextLabel, m, y + SC(5), SC(36), bh, TRUE);
+    int ex = m + SC(44);
+    MoveWindow(S.hEdit, ex, y, rc.right - m - ex, bh, TRUE);
+
+    y += bh + gap;
+    MoveWindow(S.hSlider, m, y, SC(260), bh, TRUE);
+    MoveWindow(hSizeLabel, m + SC(260) + gap, y + SC(5), SC(120), bh, TRUE);
+
+    y += bh + gap;
+    int statusH = SC(20);
+    int statusY = rc.bottom - m - statusH;
+    MoveWindow(S.hPreview, m, y, rc.right - 2 * m, statusY - gap - y, TRUE);
+    MoveWindow(S.hStatus, m, statusY, rc.right - 2 * m, statusH, TRUE);
+}
+
+static HWND mk(const wchar_t *cls, const wchar_t *text, DWORD style, DWORD exStyle, int id)
+{
+    return CreateWindowExW(exStyle, cls, text, style | WS_CHILD | WS_VISIBLE,
+                           0, 0, 10, 10, S.hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
 }
 
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -647,9 +759,33 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             S.hFont = CreateFontIndirectW(&ncm.lfMessageFont);
         if (!S.hFont) S.hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
-        S.size_px = 40;
+        INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+        InitCommonControlsEx(&icc);
+
+        S.hOpen = mk(L"BUTTON", L"Open .JHF...", BS_PUSHBUTTON | WS_TABSTOP, 0, IDC_BTN_OPEN);
+        S.hSave = mk(L"BUTTON", L"Save .SHX...", BS_PUSHBUTTON | WS_TABSTOP, 0, IDC_BTN_SAVE);
+        S.hFile = mk(L"STATIC", L"(no file)", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, IDC_STATIC_FILE);
+        hTextLabel = mk(L"STATIC", L"Text:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, IDC_STATIC_SIZE);
+        S.hEdit = mk(L"EDIT", L"ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+                     WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, IDC_EDIT_TEXT);
+        SendMessageW(S.hEdit, EM_SETLIMITTEXT, 1023, 0);
+        S.hSlider = mk(L"msctls_trackbar32", L"", WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS, 0, IDC_SLIDER);
+        SendMessageW(S.hSlider, TBM_SETRANGE, TRUE, MAKELONG(8, 120));
+        SendMessageW(S.hSlider, TBM_SETPOS, TRUE, 40);
+        SendMessageW(S.hSlider, TBM_SETTICFREQ, 8, 0);
+        hSizeLabel = mk(L"STATIC", L"Size: 40 px", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, IDC_STATIC_SIZE);
+        S.hStatus = mk(L"STATIC", L"Open a Hershey .jhf font to begin.", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, IDC_STATUS);
+
+        HFONT f = S.hFont;
+        HWND kids[] = { S.hOpen, S.hSave, S.hFile, S.hEdit, S.hSlider, hSizeLabel, hTextLabel, S.hStatus };
+        for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++)
+            SendMessageW(kids[i], WM_SETFONT, (WPARAM)f, FALSE);
+
         S.hPreview = CreateWindowExW(0, PREVIEW_CLASS, L"", WS_CHILD | WS_VISIBLE,
                                      0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_PREVIEW, NULL, NULL);
+
+        S.size_px = 40;
+        EnableWindow(S.hSave, FALSE);
         layout_all();
         return 0;
     }
@@ -657,6 +793,32 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         layout_all();
         update_preview();
         return 0;
+    case WM_HSCROLL:
+        if ((HWND)lp == S.hSlider) {
+            S.size_px = (int)SendMessageW(S.hSlider, TBM_GETPOS, 0, 0);
+            wchar_t b[32];
+            swprintf(b, 32, L"Size: %d px", S.size_px);
+            SetWindowTextW(hSizeLabel, b);
+            update_preview();
+        }
+        return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        int code = HIWORD(wp);
+        if (id == IDC_BTN_OPEN && code == BN_CLICKED) { do_open(); return 0; }
+        if (id == IDC_BTN_SAVE && code == BN_CLICKED) { do_save(); return 0; }
+        if (id == IDC_EDIT_TEXT && code == EN_CHANGE) { update_preview(); return 0; }
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        HWND ctl = (HWND)lp;
+        if (ctl == S.hStatus || ctl == S.hFile || ctl == hSizeLabel || ctl == hTextLabel) {
+            SetBkMode(dc, TRANSPARENT);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        }
+        break;
+    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -667,7 +829,6 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 // ---------------------------------------------------------------------------
 // CLI: --convert in.jhf out.shx
 // ---------------------------------------------------------------------------
-
 
 static int cli_convert(int argc, wchar_t **argv)
 {
@@ -682,11 +843,9 @@ static int cli_convert(int argc, wchar_t **argv)
     return ok ? 0 : 1;
 }
 
-
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
-
 
 static int split_cmdline(PWSTR cmd, wchar_t *argv[], int maxargs)
 {
@@ -712,10 +871,9 @@ static int split_cmdline(PWSTR cmd, wchar_t *argv[], int maxargs)
     return argc;
 }
 
-
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
 {
-    (void)hPrev;
+    (void)hPrev; (void)show;
 
     wchar_t *argv[8];
     int argc = split_cmdline(cmd, argv, 8);
