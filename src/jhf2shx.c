@@ -279,6 +279,136 @@ static void shx_encode(const Font *f, Buf *out)
 }
 
 // ---------------------------------------------------------------------------
+// SHX decode (for preview)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const unsigned char *p;
+    int len;
+} Slice;
+
+typedef struct {
+    int valid;
+    Slice g[128];
+    int above, below;
+    char name[64];
+} ShxDec;
+
+static unsigned rd16(const unsigned char *p) { return p[0] | (p[1] << 8); }
+static unsigned rd32(const unsigned char *p)
+{
+    return p[0] | (p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static int shx_decode(const Buf *file, ShxDec *d)
+{
+    memset(d, 0, sizeof(*d));
+    const unsigned char *b = file->d;
+    size_t n = file->n;
+    size_t hdr = sizeof(SHX_HDR) - 1;
+    if (!b || n < hdr + 8) return 0;
+    if (memcmp(b, SHX_HDR, hdr) != 0) return 0;
+
+    size_t p = hdr;
+    unsigned count = rd32(b + p); p += 4;
+    unsigned ilen = rd16(b + p); p += 2;
+    if (ilen < 1 || p + ilen > n) return 0;
+
+    const unsigned char *info = b + p;
+    size_t nl = 0;
+    while (nl < ilen && info[nl] != 0 && nl < sizeof(d->name) - 1) {
+        d->name[nl] = (char)info[nl];
+        nl++;
+    }
+    d->name[nl] = 0;
+    // name NUL, above, below, modes
+    size_t mi = 0;
+    while (mi < ilen && info[mi] != 0) mi++;
+    if (mi + 3 < ilen) {
+        d->above = info[mi + 1];
+        d->below = info[mi + 2];
+    }
+    if (d->above <= 0) d->above = 1;
+    p += ilen;
+
+    if (count < 1) return 0;
+    for (unsigned i = 0; i + 1 < count; i++) {
+        if (p + 4 > n) return 0;
+        unsigned code = rd16(b + p);
+        unsigned len = rd16(b + p + 2);
+        p += 4;
+        if (p + len > n) return 0;
+        if (code < 128) {
+            const unsigned char *gp = b + p;
+            int gl = (int)len;
+            if (gl > 0 && gp[0] == 0) { gp++; gl--; } // strip name NUL
+            d->g[code].p = gp;
+            d->g[code].len = gl;
+        }
+        p += len;
+    }
+    d->valid = 1;
+    return 1;
+}
+
+// Runs one glyph stream. If hdc != NULL, draws polylines at (ox, oy) with scale.
+// Returns the pen X at end of shape (= advance width).
+static int run_glyph(HDC hdc, const unsigned char *d, int len, double ox, double oy, double scale)
+{
+    if (!d || len <= 0) return 0;
+    const unsigned char *p = d, *end = d + len;
+    int x = 0, y = 0, pd = 0;
+    POINT pts[512];
+    int np = 0;
+    int drawing = hdc != NULL;
+
+    while (p < end) {
+        unsigned char c = *p++;
+        if (c == 0x00) { // end of shape
+            if (drawing && np >= 2) Polyline(hdc, pts, np);
+            np = 0;
+            break;
+        }
+        if (c == 0x01) { // pen down: stroke starts at current point
+            pd = 1;
+            if (drawing) {
+                np = 0;
+                pts[np].x = (LONG)(ox + x * scale + 0.5);
+                pts[np].y = (LONG)(oy - y * scale + 0.5);
+                np++;
+            }
+            continue;
+        }
+        if (c == 0x02) { // pen up
+            if (drawing && np >= 2) Polyline(hdc, pts, np);
+            np = 0;
+            pd = 0;
+            continue;
+        }
+        if (c == 0x08) { // XY displacement
+            if (p + 2 > end) break;
+            int dx = (signed char)p[0];
+            int dy = (signed char)p[1];
+            p += 2;
+            x += dx; y += dy;
+            if (pd && drawing) {
+                if (np == 512) {
+                    Polyline(hdc, pts, np);
+                    pts[0] = pts[np - 1];
+                    np = 1;
+                }
+                pts[np].x = (LONG)(ox + x * scale + 0.5);
+                pts[np].y = (LONG)(oy - y * scale + 0.5);
+                np++;
+            }
+            continue;
+        }
+        break; // unsupported command byte: stop safely
+    }
+    return x;
+}
+
+// ---------------------------------------------------------------------------
 // File IO
 // ---------------------------------------------------------------------------
 
@@ -346,6 +476,195 @@ static int convert_file(const wchar_t *jhfPath, Font *font, Buf *out)
 }
 
 // ---------------------------------------------------------------------------
+// GUI state
+// ---------------------------------------------------------------------------
+
+#define IDC_PREVIEW 1008
+
+#define PREVIEW_CLASS L"Jhf2ShxPreview"
+
+static struct {
+    HWND hwnd, hPreview;
+    HFONT hFont;
+    int dpi;
+    int has_shx;
+    int size_px;
+    Font *font;
+    Buf shx;
+    ShxDec dec;
+} S;
+
+#define SC(v) MulDiv((v), S.dpi, 96)
+
+static void update_preview(void)
+{
+    if (S.hPreview) InvalidateRect(S.hPreview, NULL, FALSE);
+}
+
+static void do_load_jhf(const wchar_t *path)
+{
+    Font *tmp = (Font *)calloc(1, sizeof(Font));
+    if (!tmp) die_oom();
+    Buf nb = {0};
+    if (!convert_file(path, tmp, &nb)) {
+        free(tmp);
+        MessageBoxW(S.hwnd, L"Could not parse this .jhf file.", L"jhf2shx", MB_ICONERROR);
+        return;
+    }
+    ShxDec nd;
+    if (!shx_decode(&nb, &nd)) {
+        free(tmp);
+        free(nb.d);
+        MessageBoxW(S.hwnd, L"Internal error: encoded SHX failed to decode.", L"jhf2shx", MB_ICONERROR);
+        return;
+    }
+    free(S.font);
+    S.font = tmp;
+    free(S.shx.d);
+    S.shx = nb;
+    S.dec = nd;
+    S.has_shx = 1;
+    update_preview();
+}
+
+// ---------------------------------------------------------------------------
+// Preview rendering
+// ---------------------------------------------------------------------------
+
+static void preview_paint(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+    FillRect(hdc, &rc, white);
+    DeleteObject(white);
+
+    if (!S.has_shx || !S.dec.valid) {
+        SetTextColor(hdc, RGB(128, 128, 128));
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ oldf = SelectObject(hdc, S.hFont);
+        RECT tr = rc;
+        DrawTextW(hdc, L"Open a .jhf file to preview its .shx output", -1, &tr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, oldf);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    const wchar_t *text = L"ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789";
+
+    int pad = SC(10);
+    int above = S.dec.above > 0 ? S.dec.above : 1;
+    double scale = (double)S.size_px / (double)above;
+    double asc = above * scale;
+    double desc = S.dec.below * scale;
+    int lineh = (int)((asc + desc) * 1.18);
+    if (lineh < S.size_px) lineh = S.size_px;
+
+    int pw = S.size_px / 24;
+    if (pw < 1) pw = 1;
+    if (pw > 4) pw = 4;
+    HPEN pen = CreatePen(PS_SOLID, pw, RGB(0, 0, 0));
+    HGDIOBJ oldp = SelectObject(hdc, pen);
+    int saved = SaveDC(hdc);
+    int cw = rc.right, ch = rc.bottom;
+    IntersectClipRect(hdc, pad, pad, cw - pad, ch - pad);
+
+    double x0 = pad, basey = pad + asc;
+    double penx = x0;
+
+    for (const wchar_t *t = text; *t; t++) {
+        wchar_t ch2 = *t;
+        if (ch2 == L'\r') continue;
+        if (ch2 == L'\n') { penx = x0; basey += lineh; if (basey - asc > ch - pad) break; continue; }
+        if (ch2 < 32 || ch2 > 126) ch2 = L' ';
+
+        const Slice *sl = &S.dec.g[ch2];
+        int adv = 0;
+        if (sl->p) adv = run_glyph(NULL, sl->p, sl->len, 0, 0, 1.0);
+        else if (ch2 == L' ') adv = above / 2;
+        if (adv <= 0) adv = above / 2;
+
+        if (penx + adv * scale > cw - pad && penx > x0 + 0.5) {
+            penx = x0;
+            basey += lineh;
+        }
+        if (basey + desc > ch - pad) break;
+        if (sl->p) run_glyph(hdc, sl->p, sl->len, penx, basey, scale);
+        penx += adv * scale;
+    }
+
+    RestoreDC(hdc, saved);
+    SelectObject(hdc, oldp);
+    DeleteObject(pen);
+    EndPaint(hwnd, &ps);
+}
+
+
+static LRESULT CALLBACK preview_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_PAINT:
+        preview_paint(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+
+// ---------------------------------------------------------------------------
+// Main window
+// ---------------------------------------------------------------------------
+
+static void layout_all(void)
+{
+    if (!S.hwnd) return;
+    RECT rc;
+    GetClientRect(S.hwnd, &rc);
+    int m = SC(10);
+    MoveWindow(S.hPreview, m, m, rc.right - 2 * m, rc.bottom - 2 * m, TRUE);
+}
+
+static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        S.hwnd = hwnd;
+        S.dpi = (int)GetDpiForWindow(hwnd);
+        if (S.dpi <= 0) S.dpi = 96;
+
+        NONCLIENTMETRICSW ncm;
+        ncm.cbSize = sizeof(ncm);
+        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+            S.hFont = CreateFontIndirectW(&ncm.lfMessageFont);
+        if (!S.hFont) S.hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+
+        S.size_px = 40;
+        S.hPreview = CreateWindowExW(0, PREVIEW_CLASS, L"", WS_CHILD | WS_VISIBLE,
+                                     0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)IDC_PREVIEW, NULL, NULL);
+        layout_all();
+        return 0;
+    }
+    case WM_SIZE:
+        layout_all();
+        update_preview();
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
 // CLI: --convert in.jhf out.shx
 // ---------------------------------------------------------------------------
 
@@ -362,6 +681,12 @@ static int cli_convert(int argc, wchar_t **argv)
     free(f);
     return ok ? 0 : 1;
 }
+
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
 
 static int split_cmdline(PWSTR cmd, wchar_t *argv[], int maxargs)
 {
@@ -388,20 +713,6 @@ static int split_cmdline(PWSTR cmd, wchar_t *argv[], int maxargs)
 }
 
 
-// ---------------------------------------------------------------------------
-// Main window
-// ---------------------------------------------------------------------------
-
-static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    switch (msg) {
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
 {
     (void)hPrev;
@@ -422,14 +733,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     wc.lpszClassName = L"Jhf2ShxMain";
     RegisterClassExW(&wc);
 
+    WNDCLASSEXW pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.cbSize = sizeof(pc);
+    pc.lpfnWndProc = preview_proc;
+    pc.hInstance = hInst;
+    pc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    pc.hbrBackground = NULL;
+    pc.style = CS_HREDRAW | CS_VREDRAW;
+    pc.lpszClassName = PREVIEW_CLASS;
+    RegisterClassExW(&pc);
+
     HWND hwnd = CreateWindowExW(0, L"Jhf2ShxMain", L"JHF to SHX font converter",
-                                WS_OVERLAPPEDWINDOW,
+                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 760, 540,
                                 NULL, NULL, hInst, NULL);
     if (!hwnd) return 1;
 
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+
+    if (argc >= 1 && argv[0][0] && argv[0][0] != L'-')
+        do_load_jhf(argv[0]);
 
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
