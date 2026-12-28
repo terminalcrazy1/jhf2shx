@@ -11,7 +11,7 @@
 - PS gotchas in validator: hashtable keys from `[BitConverter]::ToUInt16` are UInt16 -> cast `[int]` or lookup by int fails; don't name vars same as `[string]` params (coerces).
 - CLI: `jhf2shx.exe --convert in.jhf out.shx` (argv[0] is "--convert", args at [1],[2]). GUI preload arg works with quoted spaces.
 - Test fonts in repo: `fonts/scriptc.jhf`, `fonts/timesr.jhf` (copies of `~/Downloads/` originals).
-- App icon: `res/jhf2shx.ico` (16/32/48 DIB + 256 PNG, blue rounded square white vector "A"), rc `1 ICON`, loaded via `LoadIconW(hInst, MAKEINTRESOURCEW(1))` + `hIconSm` via `LoadImageW`.
+- App icon: `res/jhf2shx.ico` (16/32/48 DIB + 256 PNG, white bold serif capital "A" on black, rendered from Times New Roman via PS System.Drawing 4x supersample), rc `1 ICON`, loaded via `LoadIconW(hInst, MAKEINTRESOURCEW(1))` + `hIconSm` via `LoadImageW`.
 - Screenshots: `tools/shot.ps1 -Exe exe -Arg path -Out png` (PowerShell -File quote handling: pass unquoted path, script quotes if spaces). `PrintWindow` hwnd flags 2.
 - git repo at ~/jhf2shx, commits lowercase plain. Pushed to https://github.com/terminalcrazy1/jhf2shx (public, main).
 - History built component by component: spec, scaffolding, jhf parser (+info probe), shx encoder (+convert), shx decoder+preview, gui controls/dialogs, validator tool, shot helper, readme, memory; then PS-only tools, app icon, test fonts.
