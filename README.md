@@ -62,13 +62,6 @@ SHX, checks header/count/lengths/trailing bytes, `above`/`below`/`modes`, glyph 
 geometry. Sample fonts: `scriptc.jhf` (9212 bytes), `timesr.jhf` (7660 bytes), both pass.
 
 `tools/shot.ps1` captures a screenshot of the running GUI for visual checks.
-
-## Scope / known limits
-
-- Text fonts only: ASCII 32..126, horizontal writing mode (`modes = 0`).
-- No SHX advanced codes (arcs, directional vectors, glyph references) are emitted or decoded.
-- Not opened in AutoCAD itself (no CAD app on the build machine); compatibility is judged
-  by layout match with the real Autodesk sample file and the independent validator.
 - `.shx` files written are binary; GitHub/`git diff` will not show them meaningfully
   (they are gitignored anyway).
 
