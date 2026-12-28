@@ -65,5 +65,3 @@ Advance width = X of pen after final pen-up move (AutoCAD native model).
    with independent Python validator; strokes match JHF geometry exactly.
 3. Preview draws sample text (screenshot check).
 4. Build: `make` in `src/` (w64devkit gcc).
-
-Not tested: real AutoCAD/LibreCAD load (no CAD app on machine).
