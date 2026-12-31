@@ -2,8 +2,8 @@
 #
 # Usage: powershell -File tools/validate_shx.ps1 in.jhf out.shx
 #
-# Checks the SHX layout mirrors AutoCAD-86 unifont (as in real SIMPLEX8.shx) and
-# that decoded strokes/advance equal the source JHF geometry.
+# Checks the SHX layout mirrors AutoCAD-86 unifont (as in Autodesk's romans.shx)
+# and that decoded strokes/advance equal the source JHF geometry (baseline-anchored).
 
 param(
     [Parameter(Mandatory = $true)][string]$JhfPath,
@@ -19,12 +19,10 @@ function Get-Canon($strokes) {
 
 function Parse-Jhf([string]$path) {
     $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
-    $glyphs = @{}
+    $raw = @{}
     $idx = 0
-    $maxY = $null
-    $minY = $null
-    foreach ($raw in ($text -split "`n")) {
-        $line = $raw.TrimEnd("`r")
+    foreach ($lineRaw in ($text -split "`n")) {
+        $line = $lineRaw.TrimEnd("`r")
         if ($line.Trim().Length -eq 0) { continue }
         if ($idx -gt (126 - 32)) { break }
         $m = [regex]::Match($line, '^\s*(\d+)\s+(\d+)(.*)$')
@@ -53,16 +51,63 @@ function Parse-Jhf([string]$path) {
                     $cur = New-Object System.Collections.ArrayList
                     [void]$strokes.Add($cur)
                 }
-                $px = $cx - 82 - $left
-                $py = -($cy - 82)   # JHF is y-down, SHX is y-up
-                [void]$cur.Add("$px,$py")
-                if ($null -eq $maxY -or $py -gt $maxY) { $maxY = $py }
-                if ($null -eq $minY -or $py -lt $minY) { $minY = $py }
+                # raw JHF point: x shifted by left bearing, y in JHF y-down coords
+                [void]$cur.Add(@(($cx - 82 - $left), ($cy - 82)))
             }
         }
-        $glyphs[$code] = [pscustomobject]@{ Strokes = (Get-Canon $strokes); Adv = ($right - $left + 1) }
+        $raw[$code] = [pscustomobject]@{ Strokes = $strokes; Adv = ($right - $left + 1) }
     }
-    return [pscustomobject]@{ Glyphs = $glyphs; MaxY = $maxY; MinY = $minY }
+
+    # Hershey baseline: modal bottom ink y of A-Z (JHF y-down), default 9.
+    $bots = @()
+    foreach ($code in 65..90) {
+        if (-not $raw.ContainsKey($code)) { continue }
+        $bot = $null
+        foreach ($s in $raw[$code].Strokes) {
+            foreach ($p in $s) {
+                if ($null -eq $bot -or [int]$p[1] -gt $bot) { $bot = [int]$p[1] }
+            }
+        }
+        if ($null -ne $bot) { $bots += , @($bot) }
+    }
+    $hist = @{}
+    foreach ($b in $bots) {
+        if (-not $hist.ContainsKey($b[0])) { $hist[$b[0]] = 0 }
+        $hist[$b[0]]++
+    }
+    $baseline = 9
+    $best = 0
+    foreach ($b in $bots) {
+        if ($hist[$b[0]] -gt $best) { $best = $hist[$b[0]]; $baseline = [int]$b[0] }
+    }
+
+    # Convert to SHX coords: y-up, baseline at y=0 -> py = baseline - jhfY
+    $glyphs = @{}
+    $maxY = $null
+    $minY = $null
+    $capMaxY = $null
+    foreach ($code in ($raw.Keys | Sort-Object)) {
+        $g = $raw[$code]
+        $strokeStrs = New-Object System.Collections.ArrayList
+        foreach ($s in $g.Strokes) {
+            $ptStrs = New-Object System.Collections.ArrayList
+            foreach ($p in $s) {
+                $px = [int]$p[0]
+                $py = [int]($baseline - [int]$p[1])
+                if ($null -eq $maxY -or $py -gt $maxY) { $maxY = $py }
+                if ($null -eq $minY -or $py -lt $minY) { $minY = $py }
+                if ($code -ge 65 -and $code -le 90) {
+                    if ($null -eq $capMaxY -or $py -gt $capMaxY) { $capMaxY = $py }
+                }
+                [void]$ptStrs.Add("$px,$py")
+            }
+            [void]$strokeStrs.Add((@($ptStrs) -join ';'))
+        }
+        $glyphs[$code] = [pscustomobject]@{ Strokes = (@($strokeStrs) -join '|'); Adv = [int]$g.Adv }
+    }
+    return [pscustomobject]@{
+        Glyphs = $glyphs; MaxY = $maxY; MinY = $minY; CapMaxY = $capMaxY; Baseline = $baseline
+    }
 }
 
 function Decode-Stream([byte[]]$bytes, [int]$off, [int]$len) {
@@ -143,7 +188,10 @@ try {
     $jhfInfo = Parse-Jhf $JhfPath
     $shxInfo = Parse-Shx $ShxPath
 
-    $expAbove = if ($null -eq $jhfInfo.MaxY) { 1 } else { [math]::Max([int]$jhfInfo.MaxY, 1) }
+    # above = cap height (highest A-Z point above baseline); below = descent
+    $expAbove = if ($null -ne $jhfInfo.CapMaxY) { [math]::Max([int]$jhfInfo.CapMaxY, 1) }
+                elseif ($null -ne $jhfInfo.MaxY) { [math]::Max([int]$jhfInfo.MaxY, 1) }
+                else { 1 }
     $expBelow = if ($null -eq $jhfInfo.MinY) { 0 } else { [math]::Max(0, -[int]$jhfInfo.MinY) }
     if ($shxInfo.Above -ne $expAbove) { throw "above $($shxInfo.Above) != $expAbove" }
     if ($shxInfo.Below -ne $expBelow) { throw "below $($shxInfo.Below) != $expBelow" }

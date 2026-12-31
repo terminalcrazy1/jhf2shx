@@ -105,7 +105,8 @@ typedef struct {
 
 typedef struct {
     Glyph g[128]; // indexed by ASCII
-    int above, below;
+    int above, below; // SHX header: cap height above baseline, descent below baseline
+    int baseline;     // JHF y of the baseline (y-down; 9 for standard Hershey grids)
     char name[64];
 } Font;
 
@@ -193,19 +194,55 @@ static int jhf_load(const unsigned char *buf, size_t len, Font *f)
 
     if (next_ascii == 32) return 0; // no glyphs
 
-    int ymax = 0, ymin = 0;
+    // Hershey fonts are y-down with the baseline at y=+9, caps at y=-12.
+    // Find the baseline as the most common bottom ink y of A-Z (Q has a tail,
+    // so the mode is the baseline); fall back to 9.
+    int freq[256] = {0};
+    int baseline = 9, best = 0;
+    for (int c = 'A'; c <= 'Z'; c++) {
+        const Glyph *g = &f->g[c];
+        if (!g->present) continue;
+        int any = 0, bot = 0;
+        for (int s = 0; s < g->nstrokes; s++)
+            for (int i = 0; i < g->strokes[s].n; i++) {
+                int y = g->strokes[s].pts[i].y;
+                if (!any || y > bot) bot = y;
+                any = 1;
+            }
+        if (!any) continue;
+        int k = bot + 128;
+        if (k < 0 || k > 255) continue;
+        freq[k]++;
+        if (freq[k] > best) { best = freq[k]; baseline = bot; }
+    }
+    f->baseline = baseline;
+
+    // SHX header metrics, baseline-anchored like Autodesk's modern SHX fonts
+    // (e.g. romans.shx: above=21, below=7):
+    //   above = cap height (baseline - highest uppercase point)
+    //   below = descent (lowest point - baseline)
+    // Fusion scales SHX glyphs by (text size / above), so above must be the
+    // cap height, not the max y extent of the whole font.
+    int capmin = 0, allmin = 0, allmax = 0, havecap = 0, haveall = 0;
     for (int c = 32; c <= 126; c++) {
         const Glyph *g = &f->g[c];
         if (!g->present) continue;
         for (int s = 0; s < g->nstrokes; s++)
             for (int i = 0; i < g->strokes[s].n; i++) {
-                int y = -g->strokes[s].pts[i].y; // JHF is y-down; SHX is y-up
-                if (y > ymax) ymax = y;
-                if (y < ymin) ymin = y;
+                int y = g->strokes[s].pts[i].y;
+                if (!haveall || y < allmin) allmin = y;
+                if (!haveall || y > allmax) allmax = y;
+                haveall = 1;
+                if (c >= 'A' && c <= 'Z') {
+                    if (!havecap || y < capmin) capmin = y;
+                    havecap = 1;
+                }
             }
     }
-    f->above = ymax > 0 ? ymax : 1;
-    f->below = ymin < 0 ? -ymin : 0;
+    f->above = havecap ? baseline - capmin : (haveall ? baseline - allmin : 21);
+    f->below = haveall ? allmax - baseline : 0;
+    if (f->above < 1) f->above = 1;
+    if (f->below < 0) f->below = 0;
     if (f->above > 255) f->above = 255;
     if (f->below > 255) f->below = 255;
     return 1;
@@ -217,7 +254,7 @@ static int jhf_load(const unsigned char *buf, size_t len, Font *f)
 
 static const char SHX_HDR[] = "AutoCAD-86 unifont 1.0\r\n\x1a";
 
-static void encode_glyph(const Glyph *g, Buf *out)
+static void encode_glyph(const Glyph *g, int baseline, Buf *out)
 {
     put8(out, 0x00); // shape-name NUL
 
@@ -225,14 +262,15 @@ static void encode_glyph(const Glyph *g, Buf *out)
     for (int k = 0; k < g->nstrokes; k++) {
         const Stroke *st = &g->strokes[k];
         if (st->n == 0) continue;
-        int tx = st->pts[0].x - g->left, ty = -st->pts[0].y;
+        // JHF is y-down; SHX is y-up with y=0 at the baseline.
+        int tx = st->pts[0].x - g->left, ty = baseline - st->pts[0].y;
         put8(out, 0x02); // pen up
         put_move(out, tx - curx, ty - cury);
         curx = tx; cury = ty;
         put8(out, 0x01); // pen down
         for (int i = 1; i < st->n; i++) {
             tx = st->pts[i].x - g->left;
-            ty = -st->pts[i].y;
+            ty = baseline - st->pts[i].y;
             if (tx == curx && ty == cury) continue;
             put_move(out, tx - curx, ty - cury);
             curx = tx; cury = ty;
@@ -254,7 +292,7 @@ static void shx_encode(const Font *f, Buf *out)
     for (int c = 32; c <= 126; c++) {
         if (!f->g[c].present) continue;
         Buf g = {0};
-        encode_glyph(&f->g[c], &g);
+        encode_glyph(&f->g[c], f->baseline, &g);
         put16(&body, (unsigned)c);
         put16(&body, (unsigned)g.n);
         put_bytes(&body, g.d, g.n);
