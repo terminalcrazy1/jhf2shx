@@ -2,8 +2,9 @@
 
 - Goal: simple GUI `.jhf` (Hershey) -> `.shx` (AutoCAD single-line) converter + preview. User approved spec 2026-12-28. DONE + validated.
 - UI: raw Win32 API, C, single file `src/jhf2shx.c`. Build: `make` needs `~/tools/w64devkit/bin` on PATH (w64devkit 2.12.1, GCC 16.2.0). Links comctl32/comdlg32/gdi32/user32, manifest in `res/`. `-municode -mwindows`.
-- **JHF is y-DOWN** (ascenders neg y, descenders pos y); SHX y-up -> negate y in encoder + extents. Easy to get wrong; preview upside-down if missed.
-- SHX target `AutoCAD-86 unifont 1.0`, layout verified vs real SIMPLEX8.shx. Stream: 00 end, 01 pen down, 02 pen up, 08 dx dy. Advance = final pen-up X. `above`=16 `below`=21 (scriptc), 16/16 (timesr).
+- **JHF is y-DOWN**, baseline y=+9 (caps y=-12). Encoder baseline-anchors: SHX y = baseline - jhf y (caps 0..21, descenders negative). Baseline derived as modal bottom ink y of A-Z (fallback 9). `above`=cap height 21, `below`=descent (7 timesr/futural, 12 scriptc) - matches Fusion modern fonts (romans 21/7, scriptc 21/12). Old centered convention (above=below=16, y=-jhf) was wrong for Fusion.
+- Fusion SHX scaling: scale = text size / header `above` (SHFontParser.dll `divsd [rcx+0x190]`); old above=16 with 21-unit caps rendered cap = 21/16 = 1.31x requested height (1mm -> 1.31mm). Fixed 2026-12-30; output no longer byte-identical to legacy futural.shx (shifted +9, header 21/7).
+- SHX target `AutoCAD-86 unifont 1.0`. Stream: 00 end, 01 pen down, 02 pen up, 08 dx dy. Advance = final pen-up X. Preview uses same size/above scale as Fusion.
 - JHF lines -> ASCII 32+ in order; code field decorative (timesr junk). pair0 = bearings; space+R = pen up.
 - `Font` struct ~6MB -> never put on stack (stack overflow crash); always calloc.
 - `WINDOW/STATIC` handle assignment bug fixed (S.hStatus now assigned, status text shows).

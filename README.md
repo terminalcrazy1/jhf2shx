@@ -57,9 +57,14 @@ data: 0x00 (shape-name NUL) + commands
 ```
 
 Commands used: `0x00` end, `0x01` pen down, `0x02` pen up, `0x08 dx dy` signed XY
-displacement. Y is negated from JHF (SHX is y-up); glyphs are shifted so pen starts at
-x=0; advance width = `(right - left) + 1`, emitted as the final pen-up move to `(advance, 0)`.
-Layout verified byte-for-byte against a real Autodesk `SIMPLEX8.shx`.
+displacement. Y is measured up from the baseline: glyphs are shifted so pen starts at
+x=0 and y=0 is the Hershey baseline (jhf y=9; caps reach +21, descenders go negative);
+advance width = `(right - left) + 1`, emitted as the final pen-up move to `(advance, 0)`.
+`above` = cap height (21), `below` = descent (7 for timesr/futural, 12 for scriptc) —
+same baseline-anchored header convention as Autodesk's modern SHX fonts (romans.shx
+21/7, scriptc.shx 21/12). Fusion and the preview scale glyphs by `text size / above`,
+so 1 mm text height gives 1 mm cap height. Legacy AutoCAD Hershey SHX files instead
+center glyphs on y=0 with `above=below=16`, which Fusion renders 21/16 = 1.31x too tall.
 
 ## Validation
 

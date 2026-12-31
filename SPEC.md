@@ -9,14 +9,14 @@ Win32 API, C, single file, MinGW-w64 gcc (same toolkit approach as Rufus: no fra
 
 - Text lines, one glyph per line.
 - Line = 5-char glyph code, 3-char vertex count, then `count` 2-char coordinate pairs.
-- Pair value = `(c - 'R')`, so `'R'` = 0, y-up.
+- Pair value = `(c - 'R')`, so `'R'` = 0, y-down (baseline at y=+9, caps at y=-12, descenders positive).
 - Glyph code field is decorative: lines map to ASCII 32, 33, ... in file order.
   (`libhersheyfont` indexes sequentially; `timesr.jhf` has junk codes `12345`.)
 - First pair = left/right bearing. Remaining pairs = points; a pair starting with
   space = pen up (end of stroke). 1-pair lines (space) have bearings only.
 - Only ASCII 32..126 kept as glyphs.
 
-### SHX (AutoCAD-86 unifont, verified against real SIMPLEX8.shx)
+### SHX (AutoCAD-86 unifont)
 
 ```
 "AutoCAD-86 unifont 1.0\r\n\x1a"
@@ -34,8 +34,15 @@ Advance width = X of pen after final pen-up move (AutoCAD native model).
 
 ### Conversion
 
-- `above = max glyph y`, `below = max -glyph y` over whole font (in SHX y-up coords).
-- JHF is y-down, SHX is y-up: glyph coords `x' = x - left`, `y' = -y`.
+- Baseline = modal bottom ink y of A-Z in JHF (9 for standard Hershey grids; fallback 9).
+- Glyphs are baseline-anchored like Autodesk's modern SHX fonts: `x' = x - left`,
+  `y' = baseline - y` (baseline = SHX y 0, caps to +21, descenders negative).
+- `above` = cap height = `baseline - min uppercase y` (21);
+  `below` = descent = `max glyph y - baseline` (7 timesr/futural, 12 scriptc).
+  Matches modern Autodesk headers (romans.shx 21/7, scriptc.shx 21/12).
+  Fusion scales SHX glyphs by `text size / above`, so cap height = requested text height.
+- Legacy AutoCAD Hershey SHX files instead use `above=below=16` and glyphs centered on y=0;
+  that made Fusion render caps at 21/16 = 1.31x the requested height.
 - Each stroke: pen up, move to start via `08 dx dy`, pen down, then `08 dx dy` per point.
 - End: pen up, move to `(advance, 0)` where `advance = (right - left) + 1`.
 - Long displacements split into chunks of +-127.
